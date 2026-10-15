@@ -11,6 +11,8 @@ served for, so a backend error sits next to the browser events that led to it in
 sets reaches another, in PHP-FPM, in a FrankenPHP worker, in a queue worker that runs for a month,
 or in Fibers.
 
+The setup guide, and how to check that data arrives: [vinktar.com/docs/install/php](https://vinktar.com/docs/install/php).
+
 ```php
 $vinktar = new Vinktar\Client(['writeKey' => getenv('VINKTAR_KEY'), 'captureErrors' => true]);
 
