@@ -161,6 +161,21 @@ final class ClientTest extends TestCase
         self::assertSame(['method' => 'GET', 'url' => 'https://example.com/a', 'headers' => ['user-agent' => 'curl/8']], $errors[0]['request'] ?? null);
     }
 
+    public function testKnownNoiseIsSentUnlessIgnoreKnownNoiseIsOn(): void
+    {
+        $sending = new RecordingTransport();
+        $client = $this->client($sending);
+        self::assertNotSame('', $client->captureException(new \RuntimeException('Script error.')));
+        $client->flush();
+        self::assertCount(1, $sending->records('/v1/errors', 'errors'));
+
+        $ignoring = new RecordingTransport();
+        $quiet = $this->client($ignoring, ['ignoreKnownNoise' => true]);
+        self::assertSame('', $quiet->captureException(new \RuntimeException('Script error.')));
+        $quiet->flush();
+        self::assertSame([], $ignoring->records('/v1/errors', 'errors'));
+    }
+
     public function testHeadersWithNoValueAreNotAnId(): void
     {
         $client = $this->client(new RecordingTransport());

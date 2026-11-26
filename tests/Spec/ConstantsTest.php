@@ -83,10 +83,10 @@ final class ConstantsTest extends TestCase
         self::assertEqualsCanonicalizing(self::strings($json['denyMessageSubstrings'] ?? null), InboundFilter::DENY_MESSAGES);
         self::assertEqualsCanonicalizing(self::strings($json['nonAppFrameSchemes'] ?? null), InboundFilter::NON_APP_FRAME_SCHEMES);
 
-        self::assertTrue(InboundFilter::isSuppressed('Uncaught: Script error.', ['/app/src/a.php']));
-        self::assertTrue(InboundFilter::isSuppressed('boom', ['chrome-extension://x/a.js', 'about:blank']));
-        self::assertFalse(InboundFilter::isSuppressed('boom', ['chrome-extension://x/a.js', '/app/src/a.php']));
-        self::assertFalse(InboundFilter::isSuppressed('boom', []));
+        self::assertTrue(InboundFilter::isKnownNoise('Uncaught: Script error.', ['/app/src/a.php']));
+        self::assertTrue(InboundFilter::isKnownNoise('boom', ['chrome-extension://x/a.js', 'about:blank']));
+        self::assertFalse(InboundFilter::isKnownNoise('boom', ['chrome-extension://x/a.js', '/app/src/a.php']));
+        self::assertFalse(InboundFilter::isKnownNoise('boom', []));
     }
 
     public function testReservedTraitsMatchTheCanonicalKeysAndAliases(): void

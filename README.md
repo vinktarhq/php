@@ -382,6 +382,7 @@ stops. Every later call gets the same answer.
 | `maxEventsPerMinute`, `maxErrorsPerMinute` | `6000`, `100` | |
 | `dedupe` | `true` | |
 | `ignoreErrors` | `[]` | Substrings of messages not to report. |
+| `ignoreKnownNoise` | `false` | Drop known noise (`Script error.`, extension-only stacks) here instead of sending it; off, Vinktar labels it as likely noise. |
 | `sendDefaultPii` | `false` | Query strings and every request header on errors. |
 | `redactedKeys`, `propertyDenylist` | `[]` | Mask keys containing these; drop these top-level keys. |
 | `maxValueBytes`, `normalizeDepth` | `255`, `3` | |

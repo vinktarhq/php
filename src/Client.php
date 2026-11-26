@@ -790,7 +790,10 @@ final class Client
             return '';
         }
         $message = $first['value'];
-        if (InboundFilter::isSuppressed($message, array_map(static fn (array $f): string => $f['file'], $first['stack']))) {
+        // Sent by default: the server keeps known noise and labels it, so a wrong match is still visible there.
+        if ($this->o->ignoreKnownNoise && InboundFilter::isKnownNoise($message, array_map(static fn (array $f): string => $f['file'], $first['stack']))) {
+            $this->logger->debug('known noise, ignoreKnownNoise is on; not sent', ['message' => $message]);
+
             return '';
         }
         foreach ($this->o->ignoreErrors as $pattern) {

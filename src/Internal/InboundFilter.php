@@ -5,11 +5,8 @@ declare(strict_types=1);
 namespace Vinktar\Internal;
 
 /**
- * What the server suppresses, mirrored from `spec/inbound-filter.json` and asserted set-equal by a
- * test.
- *
- * That cuts both ways: known noise is dropped before it costs a request, and the SDK must never
- * produce one of these strings for an error someone wanted kept.
+ * What the server labels as likely noise, mirrored from `spec/inbound-filter.json` and asserted
+ * set-equal by a test. Sent by default; dropped here only with `ignoreKnownNoise`.
  *
  * @internal
  */
@@ -36,7 +33,7 @@ final class InboundFilter
     /**
      * @param list<string> $files the file of every frame
      */
-    public static function isSuppressed(string $message, array $files): bool
+    public static function isKnownNoise(string $message, array $files): bool
     {
         foreach (self::DENY_MESSAGES as $deny) {
             if (str_contains($message, $deny)) {

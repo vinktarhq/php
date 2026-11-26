@@ -20,7 +20,7 @@ final class Options
     private const KNOWN = [
         'writeKey', 'key', 'host', 'enabled', 'debug', 'analytics', 'errors', 'release', 'environment', 'enabledEnvironments',
         'serverName', 'initialScope', 'flushAt', 'maxQueueSize', 'requestTimeoutMs', 'gzip', 'shutdownTimeout', 'autoFlush',
-        'maxBreadcrumbs', 'sampleRate', 'errorSampleRate', 'maxErrorsPerMinute', 'maxEventsPerMinute', 'dedupe', 'ignoreErrors',
+        'maxBreadcrumbs', 'sampleRate', 'errorSampleRate', 'maxErrorsPerMinute', 'maxEventsPerMinute', 'dedupe', 'ignoreErrors', 'ignoreKnownNoise',
         'superProperties', 'sendDefaultPii', 'redactedKeys', 'propertyDenylist', 'maxValueBytes', 'normalizeDepth',
         'includeRawStack', 'attachStacktrace', 'projectRoot', 'contextLines', 'beforeSend', 'beforeTrack', 'beforeBreadcrumb',
         'onError', 'logger', 'transport', 'captureErrors', 'previousHandlerLevels',
@@ -79,6 +79,7 @@ final class Options
         public readonly ?\Closure $onError,
         public readonly Transport $transport,
         public readonly ?string $inert,
+        public readonly bool $ignoreKnownNoise = false,
     ) {
     }
 
@@ -263,6 +264,7 @@ final class Options
             dedupe: $bool('dedupe', true),
             ignoreErrors: $strings('ignoreErrors'),
             superProperties: self::map($options['superProperties'] ?? null),
+            ignoreKnownNoise: $bool('ignoreKnownNoise', false),
             sendDefaultPii: $bool('sendDefaultPii', false),
             redactedKeys: $strings('redactedKeys'),
             propertyDenylist: $strings('propertyDenylist'),
