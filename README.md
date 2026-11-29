@@ -270,6 +270,49 @@ $loggers = LoggerProvider::builder()
     ->build();
 ```
 
+Laravel with `keepsuit/laravel-opentelemetry`: publish its configuration and name the class.
+
+```php
+// php artisan vendor:publish --provider="Keepsuit\LaravelOpenTelemetry\LaravelOpenTelemetryServiceProvider" --tag="opentelemetry-config"
+// config/opentelemetry.php, under 'traces'
+'processors' => [Vinktar\OpenTelemetry\IdentitySpanProcessor::class],
+```
+
+Symfony with `traceway/opentelemetry-symfony`: that bundle takes no processors, so build the tracer
+provider in the kernel, and leave `OTEL_PHP_AUTOLOAD_ENABLED` unset.
+
+```php
+// src/Kernel.php, with Vinktar\Client public in config/services.yaml
+use OpenTelemetry\API\Globals;
+use OpenTelemetry\API\Instrumentation\Configurator;
+use OpenTelemetry\API\Trace\Propagation\TraceContextPropagator;
+use OpenTelemetry\Contrib\Otlp\SpanExporterFactory;
+use OpenTelemetry\SDK\Common\Util\ShutdownHandler;
+use OpenTelemetry\SDK\Trace\SpanProcessor\BatchSpanProcessor;
+use OpenTelemetry\SDK\Trace\TracerProvider;
+
+private static bool $traced = false;
+
+public function boot(): void
+{
+    parent::boot();
+    if (self::$traced || !isset($_SERVER['OTEL_EXPORTER_OTLP_ENDPOINT'])) {
+        return;
+    }
+    self::$traced = true;
+    $container = $this->container;
+    Globals::registerInitializer(static function (Configurator $configurator) use ($container): Configurator {
+        $tracers = new TracerProvider([
+            new IdentitySpanProcessor($container->get(Client::class)),
+            BatchSpanProcessor::builder((new SpanExporterFactory())->create())->build(),
+        ]);
+        ShutdownHandler::register($tracers->shutdown(...));
+
+        return $configurator->withTracerProvider($tracers)->withPropagator(TraceContextPropagator::getInstance());
+    });
+}
+```
+
 A span gets the identity when it starts and again when it ends, so a request's root span has the
 user who signed in while it ran. End the span before the scope does.
 

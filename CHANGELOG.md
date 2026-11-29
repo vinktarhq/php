@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0-beta.4
 
 - Logs: `Vinktar\Monolog\VinktarHandler` (Monolog 2.9 and 3) and `Client::log()` send log lines as
   OTLP/JSON with the scope's user, device and session and the active span's ids. They need the new
