@@ -41,6 +41,8 @@ This is a beta: the API can still change before 0.2.0, and the changelog says wh
 - [Analytics](#analytics)
 - [Scopes and identity](#scopes-and-identity)
 - [Errors](#errors)
+- [Logs](#logs)
+- [OpenTelemetry](#opentelemetry)
 - [Where it runs](#where-it-runs)
 - [Sending, flushing and closing](#sending-flushing-and-closing)
 - [Options](#options)
@@ -171,7 +173,105 @@ turns warnings into `ErrorException`s reports them as exceptions either way.)
 Errors carry the `getPrevious()` chain, frames with the application's marked and made relative to
 the project root, and a few lines of source around the frames nearest the crash. Secrets in
 messages and source lines (card numbers, API tokens, bearer headers) are masked before they leave.
-A repeat of the same error for the same person within five seconds is counted, not sent.
+A repeat of the same error for the same person within five seconds is counted, not sent. An error
+captured while an OpenTelemetry or Sentry span is active carries its trace and span ids.
+
+## Logs
+
+Log lines are sent with the user, device and session of the scope they were written in, and with
+the trace and span that were active. They go to Vinktar as OTLP/JSON, the OpenTelemetry format, and
+need no other package.
+
+Logs use a secret key (`vnk_sk_…`) of their own, in `otlpKey` or `VINKTAR_OTLP_KEY`. Keep it on the
+server. The write key stays where it is and goes on sending events and errors. Without `otlpKey`
+nothing is logged to Vinktar, and nothing is captured until you add the handler or call `log()`.
+
+With Monolog 2.9 or 3, add the handler:
+
+```php
+$logger->pushHandler(new Vinktar\Monolog\VinktarHandler($vinktar, 'info'));
+```
+
+Symfony:
+
+```yaml
+# config/services.yaml
+services:
+    Vinktar\Client:
+        arguments: [{ writeKey: '%env(VINKTAR_KEY)%', otlpKey: '%env(VINKTAR_OTLP_KEY)%', service: shop }]
+    Vinktar\Monolog\VinktarHandler:
+        arguments: ['@Vinktar\Client', info]
+
+# config/packages/monolog.yaml
+monolog:
+    handlers:
+        vinktar:
+            type: service
+            id: Vinktar\Monolog\VinktarHandler
+            channels: ['!event', '!doctrine']
+```
+
+Laravel, with the client in the container as above:
+
+```php
+// config/logging.php, under 'channels'; then add 'vinktar' to LOG_STACK
+'vinktar' => [
+    'driver' => 'monolog',
+    'handler' => Vinktar\Monolog\VinktarHandler::class,
+    'level' => env('LOG_LEVEL', 'info'),
+],
+
+// app/Providers/AppServiceProvider.php
+$this->app->singleton(Client::class, fn () => new Client([
+    'writeKey' => config('services.vinktar.key'),
+    'otlpKey' => config('services.vinktar.otlp_key'),
+]));
+```
+
+Without Monolog:
+
+```php
+$vinktar->log('warning', 'Payment for {order_id} declined', ['order_id' => $order->id, 'exception' => $e]);
+```
+
+The level is a PSR-3 level and placeholders are filled from the attributes. Each context key is an
+attribute under its own name, Monolog's `extra` is prefixed (`extra.request_id`), and its channel is
+the OpenTelemetry scope. An exception under `exception` becomes `exception.type`,
+`exception.message` and `exception.stacktrace`. It is never reported as an error: that stays with
+`captureException()` and `captureErrors`.
+
+Values meet the same rules as event properties: sensitive keys are masked, card numbers and tokens
+in the message and the stack trace too, and nothing a value does can reach your code. A line has at
+most 128 attributes, 32 KB of message, 16 KB of stack trace and 2 KB in any other value.
+
+Lines are kept in a queue of 2,000 and sent, up to 512 at a time, by `flush()`, at shutdown, or when
+512 are waiting. They are sent last, and never take longer than `shutdownTimeout`. A host that did not
+answer for an event is not tried again for logs. When the server asks for a wait, only logs are
+held, and a `Retry-After` counts for a minute at most. When it refuses the OTLP key, only logs stop,
+and the SDK says so once. A queue worker should call `flush()` after each job, as it does for events.
+
+If the `logger` you give the client writes to this same handler, the SDK's own lines are left out.
+
+## OpenTelemetry
+
+If you trace with OpenTelemetry, two processors put `vinktar.user_id`, `vinktar.device_id` and
+`vinktar.session_id` on its spans and log records. They need `open-telemetry/sdk` 1.10 or later.
+
+```php
+use OpenTelemetry\SDK\Logs\LoggerProvider;
+use OpenTelemetry\SDK\Trace\TracerProvider;
+use Vinktar\OpenTelemetry\IdentityLogRecordProcessor;
+use Vinktar\OpenTelemetry\IdentitySpanProcessor;
+
+$tracers = new TracerProvider([new IdentitySpanProcessor($vinktar), $yourSpanProcessor]);
+$loggers = LoggerProvider::builder()
+    ->addLogRecordProcessor(new IdentityLogRecordProcessor($vinktar))
+    ->addLogRecordProcessor($yourLogProcessor)
+    ->build();
+```
+
+A span gets the identity when it starts and again when it ends, so a request's root span has the
+user who signed in while it ran. End the span before the scope does.
 
 ## Where it runs
 
@@ -230,7 +330,7 @@ request's user as the worker shuts down, and FrankenPHP starts a new one.
 `flush()` after `frankenphp_handle_request()` returns runs after the response has been sent, so it
 adds nothing to the response time. It does hold the worker: until it returns, that worker takes no
 new request. When ingest is slow, a flush waits for it, up to `requestTimeoutMs` for each request
-it sends (errors and events are separate requests); after a failure the SDK backs off, and the
+it sends (errors and events are separate requests, and logs together take one more); after a failure the SDK backs off, and the
 flushes that follow return at once. Lower `requestTimeoutMs` if a worker should never wait that
 long.
 
@@ -361,6 +461,8 @@ stops. Every later call gets the same answer.
 | Option | Default | |
 |---|---|---|
 | `writeKey` | `$VINKTAR_KEY` | Without one the client logs an error and sends nothing. |
+| `otlpKey` | `$VINKTAR_OTLP_KEY` | A secret key (`vnk_sk_…`) for logs. Without one no logs are sent. |
+| `service` | `$OTEL_SERVICE_NAME`, the Composer package | The service name on logs. |
 | `host` | `$VINKTAR_HOST`, `https://in.vinktar.com` | |
 | `enabled` | `true` | `false`: no key needed, nothing sent. |
 | `environment` | `$VINKTAR_ENVIRONMENT`, `$APP_ENV`, `production` | |
@@ -398,8 +500,8 @@ stops. Every later call gets the same answer.
 ## How it works
 
 Every record is encoded when it is queued, so a hook that returns something unencodable costs only
-that record. Events and errors go to separate endpoints with separate holds, so a throttled event
-stream never delays a crash report. Any 2xx is an acceptance, a redirect is never followed (it would
+that record. Events, errors and logs go to separate endpoints with separate holds, so a throttled
+event stream never delays a crash report. Any 2xx is an acceptance, a redirect is never followed (it would
 carry your key somewhere else), a 429 holds only the categories the server named, and a 503 is kept
 and tried again later with backoff. What the SDK drops (sampled, deduplicated, refused, lost) is
 counted and sent to Vinktar, so you can see it.
