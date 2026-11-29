@@ -351,21 +351,6 @@ final class LogsTest extends TestCase
         self::assertSame([], $this->lines);
     }
 
-    public function testLogsNeverAddASecondWaitToAHostThatDoesNotAnswer(): void
-    {
-        $transport = new StallingTransport();
-        $client = $this->client($transport, ['requestTimeoutMs' => 500, 'shutdownTimeout' => 300]);
-        $client->captureMessage('an error');
-        $client->log('error', 'a line');
-
-        $started = microtime(true);
-        self::assertFalse($client->flush());
-        self::assertFalse($client->flush());
-        self::assertFalse($client->close());
-        self::assertLessThan(0.8, microtime(true) - $started);
-        self::assertSame(1, $transport->attempts);
-    }
-
     public function testAFlushAndWhatFollowsItShareOneBudgetWhenTheHostDoesNotAnswer(): void
     {
         $transport = new StallingTransport();

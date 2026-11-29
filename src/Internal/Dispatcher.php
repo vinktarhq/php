@@ -205,20 +205,19 @@ final class Dispatcher
             $this->reports->commit($built['taken']);
         }
         if ($delivery['status'] === 0) {
-            $this->holdRest([], $deadline);
+            $this->unanswered([], $deadline);
         }
     }
 
     /**
-     * No answer, and the deadline spent waiting for it: the flush at shutdown must not wait again for what this one never got to.
+     * A host that did not answer is not asked again for logs, nor, once the deadline went on waiting, for anything: the flush at shutdown must not wait for it a second time.
      *
-     * @param list<string> $held
+     * @param list<string> $held categories that already wait for longer
      */
-    private function holdRest(array $held, ?float $deadline): void
+    private function unanswered(array $held, ?float $deadline): void
     {
-        if (self::expired($deadline)) {
-            $this->backoff->hold(array_values(array_diff([...self::ERROR_CATEGORIES, ...self::BATCH_CATEGORIES, ...self::LOG_CATEGORIES], $held)), self::UNANSWERED_HOLD_SECONDS);
-        }
+        $rest = self::expired($deadline) ? [...self::ERROR_CATEGORIES, ...self::BATCH_CATEGORIES, ...self::LOG_CATEGORIES] : self::LOG_CATEGORIES;
+        $this->backoff->hold(array_values(array_diff($rest, $held)), self::UNANSWERED_HOLD_SECONDS);
     }
 
     /**
@@ -230,12 +229,15 @@ final class Dispatcher
         if ($owed === []) {
             return true;
         }
-        /** @var list<Entry> $accepted */
-        $accepted = [];
+        // Counted by id: a queue of logs is thousands long, and this runs in the application's own request.
+        $waiting = [];
+        foreach ($owed as $entry) {
+            $waiting[spl_object_id($entry)] = true;
+        }
         $limit = $maxItems;
 
         while (!$this->stopped && !$this->backoff->isHeld($categories) && !self::expired($deadline)) {
-            $remaining = array_values(array_filter($queue->peek(), static fn (Entry $entry): bool => \in_array($entry, $owed, true)));
+            $remaining = array_values(array_filter($queue->peek(), static fn (Entry $entry): bool => isset($waiting[spl_object_id($entry)])));
             if ($remaining === []) {
                 break;
             }
@@ -243,7 +245,9 @@ final class Dispatcher
             $result = $this->sendChunk($queue, $chunk, $endpoint, $categories, $deadline);
 
             if ($result['kind'] === 'answered') {
-                array_push($accepted, ...$result['accepted']);
+                foreach ($result['accepted'] as $entry) {
+                    unset($waiting[spl_object_id($entry)]);
+                }
                 $limit = $maxItems;
                 continue;
             }
@@ -263,13 +267,7 @@ final class Dispatcher
             break;
         }
 
-        foreach ($owed as $entry) {
-            if (!\in_array($entry, $accepted, true)) {
-                return false;
-            }
-        }
-
-        return true;
+        return $waiting === [];
     }
 
     /**
@@ -296,6 +294,8 @@ final class Dispatcher
                 $decision = $delivery['status'] === 0
                     ? ResponsePolicy::networkFailure()
                     : ResponsePolicy::decide($delivery['status'], $delivery['body'], $delivery['retryAfter'], $delivery['categories']);
+
+                $wait = $logs ? min($decision->wait, self::MAX_LOG_HOLD_SECONDS) : $decision->wait;
 
                 switch ($decision->action) {
                     case Decision::DROP:
@@ -359,7 +359,7 @@ final class Dispatcher
 
                     case Decision::HOLD:
                         $held = ResponsePolicy::holdCategories($categories, $decision->categories);
-                        $this->backoff->hold($held, $logs ? min($decision->wait, self::MAX_LOG_HOLD_SECONDS) : $decision->wait);
+                        $this->backoff->hold($held, $wait);
                         if ($logs) {
                             $this->logger->warn('the server asked for fewer logs ('.Bytes::truncate($decision->code, 128).'); sending them is paused');
                         } elseif ($decision->billing) {
@@ -394,17 +394,14 @@ final class Dispatcher
                             $queue->remove($entries);
                             $this->backoff->succeeded($categories);
                             if ($network) {
-                                $this->holdRest([], $deadline);
+                                $this->unanswered([], $deadline);
                             }
 
                             return ['kind' => 'answered', 'accepted' => []];
                         }
-                        $this->backoff->hold($categories, $logs ? min($decision->wait, self::MAX_LOG_HOLD_SECONDS) : $decision->wait, floor: true);
-                        if ($network && !$logs) {
-                            $this->backoff->hold(self::LOG_CATEGORIES, self::UNANSWERED_HOLD_SECONDS);
-                        }
+                        $this->backoff->hold($categories, $wait, floor: true);
                         if ($network) {
-                            $this->holdRest($categories, $deadline);
+                            $this->unanswered($categories, $deadline);
                         }
 
                         return ['kind' => 'retry'];
