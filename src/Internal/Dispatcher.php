@@ -12,8 +12,10 @@ use Vinktar\Version;
  * The send loop: pick a chunk, build a request, send it, act on the answer. The whole policy for a
  * 413, a 429 or a dropped connection lives here once, over a {@see Transport} that only moves bytes.
  *
- * Two queues, two endpoints, one loop. Events and errors are held and retried independently, so a
- * throttled event stream never delays a crash report.
+ * Three queues, three endpoints, one loop. Events, errors and logs are held and retried
+ * independently, so a throttled event stream never delays a crash report. Logs come last and go with
+ * a key of their own: what is refused there stops logs and nothing else, and a host that did not
+ * answer for errors or events is not asked again for logs.
  *
  * Synchronous, and it never sleeps: a hold or a backoff is a time before which nothing in those
  * categories is sent, and a flush during it answers false at once. A deadline bounds a whole flush,
@@ -29,16 +31,30 @@ final class Dispatcher
 {
     public const BATCH_CATEGORIES = ['event', 'identify'];
     public const ERROR_CATEGORIES = ['error'];
+    public const LOG_CATEGORIES = ['log'];
     public const GZIP_THRESHOLD_BYTES = 1024;
+
+    private const LOGS = '/v1/logs';
+    private const MAX_LOG_RECORDS = 512;
+    private const MAX_LOG_REQUEST_BYTES = 1_000_000;
+    private const MAX_PENDING_LOGS = 2000;
+    private const MAX_PENDING_LOG_BYTES = 8 * 1024 * 1024;
+    /** The longest a wait the server asked for holds logs. */
+    private const MAX_LOG_HOLD_SECONDS = 60;
+    /** How long logs wait after the host did not answer for events or errors. */
+    private const UNANSWERED_LOG_HOLD_SECONDS = 5;
 
     public readonly Queue $events;
     public readonly Queue $errors;
+    public readonly Queue $logs;
     public readonly Reports $reports;
     public readonly Backoff $backoff;
 
     private bool $gzip;
     private bool $stopped = false;
     private bool $billingWarned = false;
+    private bool $logsStopped = false;
+    private bool $sending = false;
 
     /**
      * @param (callable(): float)|null      $now       milliseconds
@@ -59,10 +75,14 @@ final class Dispatcher
         ?callable $now = null,
         ?callable $random = null,
         private readonly ?\Closure $onBilling = null,
+        private readonly string $otlpKey = '',
+        private readonly string $logResource = '{}',
+        private readonly int $logTimeoutMs = 2_000,
     ) {
         $this->reports = new Reports();
         $this->events = new Queue($maxQueueSize, $this->reports, $maxQueueBytes);
         $this->errors = new Queue($maxPendingErrors, $this->reports, $maxPendingErrorBytes);
+        $this->logs = new Queue(self::MAX_PENDING_LOGS, $this->reports, self::MAX_PENDING_LOG_BYTES);
         $this->backoff = new Backoff($now, $random);
         $this->gzip = $gzip;
     }
@@ -74,7 +94,30 @@ final class Dispatcher
 
     public function pending(): int
     {
-        return $this->events->count() + $this->errors->count();
+        return $this->events->count() + $this->errors->count() + $this->logs->count();
+    }
+
+    public function logsStopped(): bool
+    {
+        return $this->logsStopped;
+    }
+
+    public function logsFull(): bool
+    {
+        return $this->logs->count() >= self::MAX_PENDING_LOGS || $this->logs->bytes() >= self::MAX_PENDING_LOG_BYTES;
+    }
+
+    /** A whole request's worth of logs is waiting, and nothing says to wait longer. */
+    public function logsDue(): bool
+    {
+        return ($this->logs->count() >= self::MAX_LOG_RECORDS || $this->logs->bytes() >= self::MAX_LOG_REQUEST_BYTES)
+            && !$this->logsStopped && !$this->backoff->isHeld(self::LOG_CATEGORIES);
+    }
+
+    /** Whether a flush is running, and with it whatever the transport does. */
+    public function isSending(): bool
+    {
+        return $this->sending;
     }
 
     /** Nothing else will ever be sent. */
@@ -86,7 +129,7 @@ final class Dispatcher
     /** Give up on everything queued, counted under $reason. */
     public function abandon(string $reason): int
     {
-        return $this->errors->discardAll($reason) + $this->events->discardAll($reason);
+        return $this->errors->discardAll($reason) + $this->events->discardAll($reason) + $this->logs->discardAll($reason);
     }
 
     /**
@@ -94,12 +137,16 @@ final class Dispatcher
      */
     public function flush(?float $deadline = null): bool
     {
+        $outer = $this->sending;
+        $this->sending = true;
         try {
             return $this->drain($deadline);
         } catch (\Throwable $error) {
             $this->logger->warn('flush failed unexpectedly', ['error' => $error->getMessage()]);
 
             return false;
+        } finally {
+            $this->sending = $outer;
         }
     }
 
@@ -110,34 +157,53 @@ final class Dispatcher
         }
         $owedErrors = $this->errors->peek();
         $owedEvents = $this->events->peek();
+        $owedLogs = $this->logs->peek();
 
         // Nothing queued, but drops to report: a run where every error was a suppressed repeat is
         // exactly the run whose counts matter. They go out on their own.
         if ($owedErrors === [] && $owedEvents === []) {
-            return $this->reports->isEmpty() ? true : $this->sendReport($deadline);
+            $logs = $this->drainLogs($owedLogs, $deadline);
+            if (!$this->reports->isEmpty() && !$this->backoff->isHeld(self::LOG_CATEGORIES)) {
+                $this->sendReport($deadline);
+            }
+
+            return $logs;
         }
 
         // Errors first: they are rarer, smaller, and the thing someone is paged about.
         $errors = $this->drainQueue($this->errors, $owedErrors, '/v1/errors', self::ERROR_CATEGORIES, Limits::MAX_ERROR_ITEMS, $deadline);
         $events = $this->drainQueue($this->events, $owedEvents, '/v1/batch', self::BATCH_CATEGORIES, Limits::MAX_BATCH_ITEMS, $deadline);
 
+        $logs = $this->drainLogs($owedLogs, $deadline);
+
         // A refused key or a redirect during this flush stops everything, whatever was accepted before it.
-        return $errors && $events && !$this->isStopped();
+        return $errors && $events && $logs && !$this->isStopped();
     }
 
-    /** A request carrying only the client report. True: there was nothing else to answer for. */
-    private function sendReport(?float $deadline): bool
+    /**
+     * @param list<Entry> $owed
+     */
+    private function drainLogs(array $owed, ?float $deadline): bool
+    {
+        if ($owed === [] || $this->logsStopped) {
+            return $owed === [];
+        }
+
+        // Every request of a busy application has logs, so a host that hangs may not hold each of them for a whole request timeout.
+        return $this->drainQueue($this->logs, $owed, self::LOGS, self::LOG_CATEGORIES, self::MAX_LOG_RECORDS, $deadline ?? microtime(true) + $this->logTimeoutMs / 1000);
+    }
+
+    /** A request carrying only the client report. */
+    private function sendReport(?float $deadline): void
     {
         if ($this->backoff->isHeld(self::BATCH_CATEGORIES) || self::expired($deadline)) {
-            return true;
+            return;
         }
         $built = $this->build('/v1/batch', [], true);
         $delivery = $this->send('/v1/batch', $built['body'], $this->gzip, $deadline);
         if ($delivery['status'] >= 200 && $delivery['status'] < 300 && $built['taken'] !== null) {
             $this->reports->commit($built['taken']);
         }
-
-        return true;
     }
 
     /**
@@ -158,7 +224,7 @@ final class Dispatcher
             if ($remaining === []) {
                 break;
             }
-            $chunk = self::fitBytes(\array_slice($remaining, 0, $limit));
+            $chunk = self::fitBytes(\array_slice($remaining, 0, $limit), $endpoint === self::LOGS ? self::MAX_LOG_REQUEST_BYTES : Limits::MAX_REQUEST_BYTES);
             $result = $this->sendChunk($queue, $chunk, $endpoint, $categories, $deadline);
 
             if ($result['kind'] === 'answered') {
@@ -204,6 +270,7 @@ final class Dispatcher
             return ['kind' => 'split'];
         }
 
+        $logs = $endpoint === self::LOGS;
         $queue->lease($entries);
         try {
             $built = $this->build($endpoint, $entries, true);
@@ -220,6 +287,9 @@ final class Dispatcher
                         $this->backoff->succeeded($categories);
                         $queue->remove($entries);
                         if ($decision->code === 'ok') {
+                            if ($logs) {
+                                return ['kind' => 'answered', 'accepted' => $this->logsRejected($delivery['body'], \count($entries)) ? [] : $entries];
+                            }
                             if ($built['taken'] !== null) {
                                 $this->reports->commit($built['taken']);
                             }
@@ -253,6 +323,11 @@ final class Dispatcher
                         return ['kind' => 'answered', 'accepted' => []];
 
                     case Decision::SHUTDOWN:
+                        if ($logs) {
+                            $this->stopLogs($decision->code, $delivery['status']);
+
+                            return ['kind' => 'stop'];
+                        }
                         $this->stopped = true;
                         if ($decision->code === 'redirect') {
                             $this->logger->error("the ingest host answered with a redirect ({$delivery['status']}); it was not followed, and nothing more will be sent from this client. Point host at the ingest URL itself");
@@ -269,8 +344,10 @@ final class Dispatcher
 
                     case Decision::HOLD:
                         $held = ResponsePolicy::holdCategories($categories, $decision->categories);
-                        $this->backoff->hold($held, $decision->wait);
-                        if ($decision->billing) {
+                        $this->backoff->hold($held, $logs ? min($decision->wait, self::MAX_LOG_HOLD_SECONDS) : $decision->wait);
+                        if ($logs) {
+                            $this->logger->warn('the server asked for fewer logs ('.Bytes::truncate($decision->code, 128).'); sending them is paused');
+                        } elseif ($decision->billing) {
                             if (!$this->billingWarned) {
                                 $this->billingWarned = true;
                                 $this->logger->error("the monthly cap was reached ({$decision->code}); sending pauses, and is tried again at most every six hours");
@@ -304,13 +381,48 @@ final class Dispatcher
 
                             return ['kind' => 'answered', 'accepted' => []];
                         }
-                        $this->backoff->hold($categories, $decision->wait, floor: true);
+                        $this->backoff->hold($categories, $logs ? min($decision->wait, self::MAX_LOG_HOLD_SECONDS) : $decision->wait, floor: true);
+                        if ($network && !$logs) {
+                            $this->backoff->hold(self::LOG_CATEGORIES, self::UNANSWERED_LOG_HOLD_SECONDS);
+                        }
 
                         return ['kind' => 'retry'];
                 }
             }
         } finally {
             $queue->release($entries);
+        }
+    }
+
+    /** A 200 whose partialSuccess says some records were not kept. OTLP does not say which, and they are not sent again. */
+    private function logsRejected(mixed $body, int $sent): bool
+    {
+        $partial = \is_array($body) ? ($body['partialSuccess'] ?? null) : null;
+        if (!\is_array($partial)) {
+            return false;
+        }
+        $count = $partial['rejectedLogRecords'] ?? 0;
+        $rejected = is_numeric($count) ? (int) max(0, min($sent, (float) $count)) : 0;
+        $message = \is_string($partial['errorMessage'] ?? null) ? Bytes::truncate($partial['errorMessage'], 512) : '';
+        if ($rejected > 0) {
+            $this->reports->record('invalid', 'log', $rejected);
+            $this->logger->warn("the server rejected {$rejected} of {$sent} log record(s)".($message === '' ? '' : ": {$message}"));
+        } elseif ($message !== '') {
+            $this->logger->warn("the server accepted the logs, and says: {$message}");
+        }
+
+        return $rejected > 0;
+    }
+
+    /** Logs alone: the key they are sent with is not the one events and errors use. */
+    private function stopLogs(string $code, int $status): void
+    {
+        $this->logsStopped = true;
+        if ($code === 'redirect') {
+            $this->logger->error("the ingest host answered a log request with a redirect ({$status}); it was not followed, and no more logs will be sent from this client");
+        } else {
+            $this->logger->error("the OTLP key was refused ({$code}); no more logs will be sent");
+            $this->logs->discardAll('send_error');
         }
     }
 
@@ -338,7 +450,7 @@ final class Dispatcher
         }
         $headers = [
             'Content-Type' => 'application/json',
-            'X-Vinktar-Key' => $this->writeKey,
+            'X-Vinktar-Key' => $endpoint === self::LOGS ? $this->otlpKey : $this->writeKey,
             'User-Agent' => Version::LIB.'/'.Version::VERSION,
         ];
         if ($gzip && \strlen($body) >= self::GZIP_THRESHOLD_BYTES && \function_exists('gzencode')) {
@@ -380,6 +492,9 @@ final class Dispatcher
      */
     private function build(string $endpoint, array $entries, bool $withReport): array
     {
+        if ($endpoint === self::LOGS) {
+            return ['body' => $this->logsBody($entries), 'taken' => null];
+        }
         $parts = [];
         if ($endpoint === '/v1/batch') {
             $batch = [];
@@ -415,24 +530,43 @@ final class Dispatcher
         return ['body' => '{'.implode(',', $parts).'}', 'taken' => $taken];
     }
 
+    /**
+     * An OTLP/JSON ExportLogsServiceRequest: one resource, and a scope for each channel.
+     *
+     * @param list<Entry> $entries
+     */
+    private function logsBody(array $entries): string
+    {
+        $channels = [];
+        foreach ($entries as $entry) {
+            $channels[$entry->channel][] = $entry->json;
+        }
+        $scopes = [];
+        foreach ($channels as $name => $records) {
+            $scopes[] = '{"scope":{"name":'.json_encode((string) $name, \JSON_THROW_ON_ERROR | \JSON_INVALID_UTF8_SUBSTITUTE).'},"logRecords":['.implode(',', $records).']}';
+        }
+
+        return '{"resourceLogs":[{"resource":'.$this->logResource.',"scopeLogs":['.implode(',', $scopes).']}]}';
+    }
+
     private static function expired(?float $deadline): bool
     {
         return $deadline !== null && microtime(true) >= $deadline;
     }
 
     /**
-     * At most as many leading entries as fit the request ceiling, and always at least one.
+     * At most as many leading entries as fit $max bytes, and always at least one.
      *
      * @param list<Entry> $entries
      *
      * @return list<Entry>
      */
-    private static function fitBytes(array $entries): array
+    private static function fitBytes(array $entries, int $max): array
     {
         $bytes = 0;
         $count = 0;
         foreach ($entries as $entry) {
-            if ($count > 0 && $bytes + $entry->bytes() > Limits::MAX_REQUEST_BYTES) {
+            if ($count > 0 && $bytes + $entry->bytes() > $max) {
                 break;
             }
             $bytes += $entry->bytes();

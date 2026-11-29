@@ -17,7 +17,7 @@ use Vinktar\Tests\Spec\SpecFile;
 use Vinktar\Tests\Support\HostileRunner;
 
 $args = is_array($_SERVER['argv'] ?? null) ? array_values(array_filter($_SERVER['argv'], \is_string(...))) : [];
-$case = SpecFile::cases('fixtures/hostile.json')[$args[1] ?? ''][0] ?? null;
+$case = (SpecFile::cases('fixtures/hostile.json') + HostileRunner::logCases())[$args[1] ?? ''][0] ?? null;
 if ($case === null) {
     fwrite(\STDERR, "no such case\n");
     exit(2);

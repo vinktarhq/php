@@ -38,6 +38,7 @@ final class Normalizer
     /**
      * @param list<string> $redactedKeys     extra key fragments to redact, on top of the built-in set
      * @param list<string> $propertyDenylist top-level keys dropped outright, by exact name
+     * @param int          $maxNodes         nested values visited in one normalize() call
      */
     public function __construct(
         private readonly int $maxStringBytes = Limits::MAX_STRING_BYTES,
@@ -45,6 +46,7 @@ final class Normalizer
         private readonly int $maxProperties = Limits::MAX_PROPERTIES_PER_EVENT,
         private readonly array $redactedKeys = [],
         private readonly array $propertyDenylist = [],
+        private readonly int $maxNodes = self::MAX_NODES,
     ) {
     }
 
@@ -58,7 +60,7 @@ final class Normalizer
     {
         $out = [];
         $count = 0;
-        $budget = self::MAX_NODES;
+        $budget = $this->maxNodes;
         foreach ($props as $key => $value) {
             $key = (string) $key;
             if ($count >= $this->maxProperties) {
