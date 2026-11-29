@@ -144,7 +144,6 @@ final class Client
             },
             otlpKey: $this->o->otlpKey,
             logResource: $this->o->otlpKey === '' ? '{}' : LogRecord::resource($this->o),
-            logTimeoutMs: $this->o->shutdownTimeout,
         );
 
         if ($this->o->inert === null && $this->o->autoFlush) {
@@ -694,8 +693,9 @@ final class Client
     }
 
     /**
-     * Send what is queued. True only when everything queued when the call started was accepted by the
-     * server; false while any of it is held, retrying, or was refused. Safe to call again later.
+     * Send what is queued, in `shutdownTimeout` at most. True only when everything queued when the call
+     * started was accepted by the server; false while any of it is held, retrying, or was refused, or
+     * when the time ran out. What was not sent stays queued. Safe to call again later.
      */
     public function flush(): bool
     {
@@ -710,7 +710,7 @@ final class Client
                 Handlers::reportSurvived(error_get_last());
             }
 
-            return $this->dispatcher->flush();
+            return $this->dispatcher->flush($this->deadline());
         }, false);
     }
 

@@ -366,6 +366,59 @@ final class LogsTest extends TestCase
         self::assertSame(1, $transport->attempts);
     }
 
+    public function testAFlushAndWhatFollowsItShareOneBudgetWhenTheHostDoesNotAnswer(): void
+    {
+        $transport = new StallingTransport();
+        $client = $this->client($transport, ['requestTimeoutMs' => 5000, 'shutdownTimeout' => 300]);
+        $client->captureMessage('an error');
+        $client->track('an_event');
+        $client->log('info', 'a line');
+
+        $started = microtime(true);
+        self::assertFalse($client->flush());
+        self::assertFalse($client->flush());
+        self::assertFalse($client->close());
+        self::assertLessThan(0.5, microtime(true) - $started);
+        self::assertSame(1, $transport->attempts);
+    }
+
+    public function testADeadlineSpentWaitingHoldsTheRestAndLosesNothing(): void
+    {
+        $now = 0.0;
+        $stalling = new StallingTransport();
+        $answering = new RecordingTransport();
+        $transport = new class($stalling, $answering) implements Transport {
+            public bool $down = true;
+
+            public function __construct(private readonly Transport $stalling, private readonly Transport $answering)
+            {
+            }
+
+            public function send(string $url, array $headers, string $body, int $timeoutMs): \Vinktar\Transport\Response
+            {
+                return ($this->down ? $this->stalling : $this->answering)->send($url, $headers, $body, $timeoutMs);
+            }
+        };
+        $dispatcher = new \Vinktar\Internal\Dispatcher($transport, new \Vinktar\Internal\Logger(static function (): void {}), 'https://in.example', 'vnk_pk_x', 10, 10, 10_000, 10_000, false, 5000, static function () use (&$now): float {
+            return $now;
+        }, otlpKey: 'vnk_sk_x');
+        $dispatcher->events->push('event', ['event' => 'kept']);
+        $dispatcher->logs->push('log', ['body' => ['stringValue' => 'kept']]);
+        // The third failure drops the error, and holds the rest like the two before it.
+        for ($round = 1; $round <= 3; ++$round) {
+            if ($round === 1) {
+                $dispatcher->errors->push('error', ['message' => 'dropped']);
+            }
+            self::assertFalse($dispatcher->flush(microtime(true) + 0.2));
+            self::assertFalse($dispatcher->flush(microtime(true) + 0.2));
+            self::assertSame($round, $stalling->attempts);
+            $now += 60_000;
+        }
+        $transport->down = false;
+        self::assertTrue($dispatcher->flush(microtime(true) + 0.2));
+        self::assertSame(['/v1/batch', '/v1/logs'], array_column($answering->requests, 'path'));
+    }
+
     public function testWhatTheSdkItselfCausesToBeLoggedIsNeverSent(): void
     {
         $inner = new RecordingTransport();

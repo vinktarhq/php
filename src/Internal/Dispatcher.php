@@ -41,8 +41,10 @@ final class Dispatcher
     private const MAX_PENDING_LOG_BYTES = 8 * 1024 * 1024;
     /** The longest a wait the server asked for holds logs. */
     private const MAX_LOG_HOLD_SECONDS = 60;
-    /** How long logs wait after the host did not answer for events or errors. */
-    private const UNANSWERED_LOG_HOLD_SECONDS = 5;
+    /** How long the rest waits for a host that did not answer. */
+    private const UNANSWERED_HOLD_SECONDS = 5;
+    /** With less than this left of its deadline a flush starts no request. */
+    private const MIN_REQUEST_SECONDS = 0.05;
 
     public readonly Queue $events;
     public readonly Queue $errors;
@@ -77,7 +79,6 @@ final class Dispatcher
         private readonly ?\Closure $onBilling = null,
         private readonly string $otlpKey = '',
         private readonly string $logResource = '{}',
-        private readonly int $logTimeoutMs = 2_000,
     ) {
         $this->reports = new Reports();
         $this->events = new Queue($maxQueueSize, $this->reports, $maxQueueBytes);
@@ -189,8 +190,7 @@ final class Dispatcher
             return $owed === [];
         }
 
-        // Every request of a busy application has logs, so a host that hangs may not hold each of them for a whole request timeout.
-        return $this->drainQueue($this->logs, $owed, self::LOGS, self::LOG_CATEGORIES, self::MAX_LOG_RECORDS, $deadline ?? microtime(true) + $this->logTimeoutMs / 1000);
+        return $this->drainQueue($this->logs, $owed, self::LOGS, self::LOG_CATEGORIES, self::MAX_LOG_RECORDS, $deadline);
     }
 
     /** A request carrying only the client report. */
@@ -203,6 +203,21 @@ final class Dispatcher
         $delivery = $this->send('/v1/batch', $built['body'], $this->gzip, $deadline);
         if ($delivery['status'] >= 200 && $delivery['status'] < 300 && $built['taken'] !== null) {
             $this->reports->commit($built['taken']);
+        }
+        if ($delivery['status'] === 0) {
+            $this->holdRest([], $deadline);
+        }
+    }
+
+    /**
+     * No answer, and the deadline spent waiting for it: the flush at shutdown must not wait again for what this one never got to.
+     *
+     * @param list<string> $held
+     */
+    private function holdRest(array $held, ?float $deadline): void
+    {
+        if (self::expired($deadline)) {
+            $this->backoff->hold(array_values(array_diff([...self::ERROR_CATEGORIES, ...self::BATCH_CATEGORIES, ...self::LOG_CATEGORIES], $held)), self::UNANSWERED_HOLD_SECONDS);
         }
     }
 
@@ -378,12 +393,18 @@ final class Dispatcher
                             }
                             $queue->remove($entries);
                             $this->backoff->succeeded($categories);
+                            if ($network) {
+                                $this->holdRest([], $deadline);
+                            }
 
                             return ['kind' => 'answered', 'accepted' => []];
                         }
                         $this->backoff->hold($categories, $logs ? min($decision->wait, self::MAX_LOG_HOLD_SECONDS) : $decision->wait, floor: true);
                         if ($network && !$logs) {
-                            $this->backoff->hold(self::LOG_CATEGORIES, self::UNANSWERED_LOG_HOLD_SECONDS);
+                            $this->backoff->hold(self::LOG_CATEGORIES, self::UNANSWERED_HOLD_SECONDS);
+                        }
+                        if ($network) {
+                            $this->holdRest($categories, $deadline);
                         }
 
                         return ['kind' => 'retry'];
@@ -551,7 +572,7 @@ final class Dispatcher
 
     private static function expired(?float $deadline): bool
     {
-        return $deadline !== null && microtime(true) >= $deadline;
+        return $deadline !== null && microtime(true) >= $deadline - self::MIN_REQUEST_SECONDS;
     }
 
     /**

@@ -11,6 +11,11 @@
   put the scope's identity on spans and log records.
 - Errors captured while an OpenTelemetry or Sentry span is active carry `trace_id` and `span_id`.
 - A `Retry-After` too large for an integer no longer raises a warning in the application on PHP 8.5.
+- `flush()` takes `shutdownTimeout` (2 seconds) at most, for errors, events and logs together. It
+  waited up to `requestTimeoutMs` (5 seconds) for each, so a host that accepted connections and never
+  answered could hold a PHP process for 10 seconds or more. What does not fit stays queued, `flush()`
+  returns `false`, and the flush at shutdown does not wait for that host again. Raise
+  `shutdownTimeout` if a script needs longer.
 - A `logger` that calls back into the client while it is being written to no longer starts another
   line.
 

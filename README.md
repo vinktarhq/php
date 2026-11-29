@@ -329,10 +329,9 @@ request's user as the worker shuts down, and FrankenPHP starts a new one.
 
 `flush()` after `frankenphp_handle_request()` returns runs after the response has been sent, so it
 adds nothing to the response time. It does hold the worker: until it returns, that worker takes no
-new request. When ingest is slow, a flush waits for it, up to `requestTimeoutMs` for each request
-it sends (errors and events are separate requests, and logs together take one more); after a failure the SDK backs off, and the
-flushes that follow return at once. Lower `requestTimeoutMs` if a worker should never wait that
-long.
+new request. When ingest is slow, a flush waits for it, up to `shutdownTimeout` for errors, events
+and logs together; after a failure the SDK backs off, and the flushes that follow return at once.
+Lower `shutdownTimeout` if a worker should never wait that long.
 
 **Laravel Octane.** Build the client once per worker by warming it, start a scope when a request
 arrives, and flush when Octane has sent the response:
@@ -443,9 +442,9 @@ $vinktar->close();                // once, when a worker stops
 
 Sending is synchronous and bounded. Records are sent when the queue reaches `flushAt`, when you
 call `flush()`, and when the process shuts down (`autoFlush`). The send that `flushAt` triggers
-happens inside your `track()` or `captureException()` call, so it is held to `shutdownTimeout`
-for everything it sends, not to a request timeout per endpoint; when the host does not answer, the
-next captures queue and return at once until the backoff has passed. There is no background thread and
+happens inside your `track()` or `captureException()` call. Every one of them is held to
+`shutdownTimeout` for everything it sends, not to a request timeout per endpoint; when the host does
+not answer within it, the next captures and flushes return at once until the backoff has passed. There is no background thread and
 nothing ever sleeps: when the server asks the SDK to wait (a rate limit, an outage), the wait is
 remembered, and a flush during it returns `false` at once.
 
@@ -474,8 +473,8 @@ stops. Every later call gets the same answer.
 | `superProperties` | `[]` | On every event, from every scope. |
 | `flushAt` | `20` | Records that trigger a send. |
 | `maxQueueSize` | `1000` | Oldest dropped beyond it, and counted. |
-| `requestTimeoutMs` | `5000` | One deadline for the whole request. |
-| `shutdownTimeout` | `2000` | The bound on `close()`, the shutdown flush, and a send triggered by `flushAt`. |
+| `requestTimeoutMs` | `5000` | The bound on one request, inside `shutdownTimeout`. |
+| `shutdownTimeout` | `2000` | The bound on `flush()`, `close()`, the shutdown flush, and a send triggered by `flushAt`. |
 | `autoFlush` | `true` | Flush when the process shuts down, or when the client is released before that. |
 | `gzip` | `true` | Bodies over 1 KiB, when `ext-zlib` is loaded. |
 | `captureErrors` | `false` | Install the error handlers. |
