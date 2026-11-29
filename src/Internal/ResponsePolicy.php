@@ -155,7 +155,7 @@ final class ResponsePolicy
         }
         $header = trim($header);
         if (is_numeric($header)) {
-            return max(0, (int) ceil((float) $header));
+            return self::seconds((float) $header);
         }
         $at = strtotime($header);
         if ($at === false) {
@@ -163,6 +163,12 @@ final class ResponsePolicy
         }
 
         return max(0, $at - ($now ?? time()));
+    }
+
+    /** Whole seconds, at most a year: PHP 8.5 warns about a float that does not fit an integer. */
+    private static function seconds(float $value): int
+    {
+        return (int) ceil(max(0.0, min($value, 31_536_000.0)));
     }
 
     /**
@@ -177,7 +183,7 @@ final class ResponsePolicy
         }
         $parts = explode(':', $header, 2);
         $rawSeconds = trim($parts[0]);
-        $seconds = is_numeric($rawSeconds) ? max(0, (int) ceil((float) $rawSeconds)) : 0;
+        $seconds = is_numeric($rawSeconds) ? self::seconds((float) $rawSeconds) : 0;
         $categories = array_values(array_filter(array_map('trim', explode(';', $parts[1] ?? '')), static fn (string $c): bool => $c !== ''));
 
         return ['seconds' => $seconds, 'categories' => $categories];

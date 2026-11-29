@@ -11,7 +11,17 @@ declare(strict_types=1);
  * The application's error handler throws for every level, the way a strict framework's does.
  */
 
-require __DIR__.'/../../vendor/autoload.php';
+// Not Composer's autoloader: some development packages run code in it, and need what is switched off here.
+spl_autoload_register(static function (string $class): void {
+    $path = match (true) {
+        str_starts_with($class, 'Vinktar\\Tests\\') => __DIR__.'/../'.substr($class, 14),
+        str_starts_with($class, 'Vinktar\\') => __DIR__.'/../../src/'.substr($class, 8),
+        default => null,
+    };
+    if ($path !== null) {
+        require strtr($path, '\\', '/').'.php';
+    }
+});
 
 use Vinktar\Client;
 use Vinktar\Tests\Support\FileTransport;

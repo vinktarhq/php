@@ -41,6 +41,8 @@ This is a beta: the API can still change before 0.2.0, and the changelog says wh
 - [Analytics](#analytics)
 - [Scopes and identity](#scopes-and-identity)
 - [Errors](#errors)
+- [Logs](#logs)
+- [OpenTelemetry](#opentelemetry)
 - [Where it runs](#where-it-runs)
 - [Sending, flushing and closing](#sending-flushing-and-closing)
 - [Options](#options)
@@ -171,7 +173,148 @@ turns warnings into `ErrorException`s reports them as exceptions either way.)
 Errors carry the `getPrevious()` chain, frames with the application's marked and made relative to
 the project root, and a few lines of source around the frames nearest the crash. Secrets in
 messages and source lines (card numbers, API tokens, bearer headers) are masked before they leave.
-A repeat of the same error for the same person within five seconds is counted, not sent.
+A repeat of the same error for the same person within five seconds is counted, not sent. An error
+captured while an OpenTelemetry or Sentry span is active carries its trace and span ids.
+
+## Logs
+
+Log lines are sent with the user, device and session of the scope they were written in, and with
+the trace and span that were active. They go to Vinktar as OTLP/JSON, the OpenTelemetry format, and
+need no other package.
+
+Logs use a secret key (`vnk_sk_…`) of their own, in `otlpKey` or `VINKTAR_OTLP_KEY`. Keep it on the
+server. The write key stays where it is and goes on sending events and errors. Without `otlpKey`
+nothing is logged to Vinktar, and nothing is captured until you add the handler or call `log()`.
+
+With Monolog 2.9 or 3, add the handler:
+
+```php
+$logger->pushHandler(new Vinktar\Monolog\VinktarHandler($vinktar, 'info'));
+```
+
+Symfony:
+
+```yaml
+# config/services.yaml
+services:
+    Vinktar\Client:
+        arguments: [{ writeKey: '%env(VINKTAR_KEY)%', otlpKey: '%env(VINKTAR_OTLP_KEY)%', service: shop }]
+    Vinktar\Monolog\VinktarHandler:
+        arguments: ['@Vinktar\Client', info]
+
+# config/packages/monolog.yaml
+monolog:
+    handlers:
+        vinktar:
+            type: service
+            id: Vinktar\Monolog\VinktarHandler
+            channels: ['!event', '!doctrine']
+```
+
+Laravel, with the client in the container as above:
+
+```php
+// config/logging.php, under 'channels'; then add 'vinktar' to LOG_STACK
+'vinktar' => [
+    'driver' => 'monolog',
+    'handler' => Vinktar\Monolog\VinktarHandler::class,
+    'level' => env('LOG_LEVEL', 'info'),
+],
+
+// app/Providers/AppServiceProvider.php
+$this->app->singleton(Client::class, fn () => new Client([
+    'writeKey' => config('services.vinktar.key'),
+    'otlpKey' => config('services.vinktar.otlp_key'),
+]));
+```
+
+Without Monolog:
+
+```php
+$vinktar->log('warning', 'Payment for {order_id} declined', ['order_id' => $order->id, 'exception' => $e]);
+```
+
+The level is a PSR-3 level and placeholders are filled from the attributes. Each context key is an
+attribute under its own name, Monolog's `extra` is prefixed (`extra.request_id`), and its channel is
+the OpenTelemetry scope. An exception under `exception` becomes `exception.type`,
+`exception.message` and `exception.stacktrace`. It is never reported as an error: that stays with
+`captureException()` and `captureErrors`.
+
+Values meet the same rules as event properties: sensitive keys are masked, card numbers and tokens
+in the message and the stack trace too, and nothing a value does can reach your code. A line has at
+most 128 attributes, 32 KB of message, 16 KB of stack trace and 2 KB in any other value.
+
+Lines are kept in a queue of 2,000 and sent, up to 512 at a time, by `flush()`, at shutdown, or when
+512 are waiting. They are sent last, and never take longer than `shutdownTimeout`. A host that did not
+answer for an event is not tried again for logs. When the server asks for a wait, only logs are
+held, and a `Retry-After` counts for a minute at most. When it refuses the OTLP key, only logs stop,
+and the SDK says so once. A queue worker should call `flush()` after each job, as it does for events.
+
+If the `logger` you give the client writes to this same handler, the SDK's own lines are left out.
+
+## OpenTelemetry
+
+If you trace with OpenTelemetry, two processors put `vinktar.user_id`, `vinktar.device_id` and
+`vinktar.session_id` on its spans and log records. They need `open-telemetry/sdk` 1.10 or later.
+
+```php
+use OpenTelemetry\SDK\Logs\LoggerProvider;
+use OpenTelemetry\SDK\Trace\TracerProvider;
+use Vinktar\OpenTelemetry\IdentityLogRecordProcessor;
+use Vinktar\OpenTelemetry\IdentitySpanProcessor;
+
+$tracers = new TracerProvider([new IdentitySpanProcessor($vinktar), $yourSpanProcessor]);
+$loggers = LoggerProvider::builder()
+    ->addLogRecordProcessor(new IdentityLogRecordProcessor($vinktar))
+    ->addLogRecordProcessor($yourLogProcessor)
+    ->build();
+```
+
+Laravel with `keepsuit/laravel-opentelemetry`: publish its configuration and name the class.
+
+```php
+// php artisan vendor:publish --provider="Keepsuit\LaravelOpenTelemetry\LaravelOpenTelemetryServiceProvider" --tag="opentelemetry-config"
+// config/opentelemetry.php, under 'traces'
+'processors' => [Vinktar\OpenTelemetry\IdentitySpanProcessor::class],
+```
+
+Symfony with `traceway/opentelemetry-symfony`: that bundle takes no processors, so build the tracer
+provider in the kernel, and leave `OTEL_PHP_AUTOLOAD_ENABLED` unset.
+
+```php
+// src/Kernel.php, with Vinktar\Client public in config/services.yaml
+use OpenTelemetry\API\Globals;
+use OpenTelemetry\API\Instrumentation\Configurator;
+use OpenTelemetry\API\Trace\Propagation\TraceContextPropagator;
+use OpenTelemetry\Contrib\Otlp\SpanExporterFactory;
+use OpenTelemetry\SDK\Common\Util\ShutdownHandler;
+use OpenTelemetry\SDK\Trace\SpanProcessor\BatchSpanProcessor;
+use OpenTelemetry\SDK\Trace\TracerProvider;
+
+private static bool $traced = false;
+
+public function boot(): void
+{
+    parent::boot();
+    if (self::$traced || !isset($_SERVER['OTEL_EXPORTER_OTLP_ENDPOINT'])) {
+        return;
+    }
+    self::$traced = true;
+    $container = $this->container;
+    Globals::registerInitializer(static function (Configurator $configurator) use ($container): Configurator {
+        $tracers = new TracerProvider([
+            new IdentitySpanProcessor($container->get(Client::class)),
+            BatchSpanProcessor::builder((new SpanExporterFactory())->create())->build(),
+        ]);
+        ShutdownHandler::register($tracers->shutdown(...));
+
+        return $configurator->withTracerProvider($tracers)->withPropagator(TraceContextPropagator::getInstance());
+    });
+}
+```
+
+A span gets the identity when it starts and again when it ends, so a request's root span has the
+user who signed in while it ran. End the span before the scope does.
 
 ## Where it runs
 
@@ -229,10 +372,9 @@ request's user as the worker shuts down, and FrankenPHP starts a new one.
 
 `flush()` after `frankenphp_handle_request()` returns runs after the response has been sent, so it
 adds nothing to the response time. It does hold the worker: until it returns, that worker takes no
-new request. When ingest is slow, a flush waits for it, up to `requestTimeoutMs` for each request
-it sends (errors and events are separate requests); after a failure the SDK backs off, and the
-flushes that follow return at once. Lower `requestTimeoutMs` if a worker should never wait that
-long.
+new request. When ingest is slow, a flush waits for it, up to `shutdownTimeout` for errors, events
+and logs together; after a failure the SDK backs off, and the flushes that follow return at once.
+Lower `shutdownTimeout` if a worker should never wait that long.
 
 **Laravel Octane.** Build the client once per worker by warming it, start a scope when a request
 arrives, and flush when Octane has sent the response:
@@ -343,9 +485,9 @@ $vinktar->close();                // once, when a worker stops
 
 Sending is synchronous and bounded. Records are sent when the queue reaches `flushAt`, when you
 call `flush()`, and when the process shuts down (`autoFlush`). The send that `flushAt` triggers
-happens inside your `track()` or `captureException()` call, so it is held to `shutdownTimeout`
-for everything it sends, not to a request timeout per endpoint; when the host does not answer, the
-next captures queue and return at once until the backoff has passed. There is no background thread and
+happens inside your `track()` or `captureException()` call. Every one of them is held to
+`shutdownTimeout` for everything it sends, not to a request timeout per endpoint; when the host does
+not answer within it, the next captures and flushes return at once until the backoff has passed. There is no background thread and
 nothing ever sleeps: when the server asks the SDK to wait (a rate limit, an outage), the wait is
 remembered, and a flush during it returns `false` at once.
 
@@ -361,6 +503,8 @@ stops. Every later call gets the same answer.
 | Option | Default | |
 |---|---|---|
 | `writeKey` | `$VINKTAR_KEY` | Without one the client logs an error and sends nothing. |
+| `otlpKey` | `$VINKTAR_OTLP_KEY` | A secret key (`vnk_sk_…`) for logs. Without one no logs are sent. |
+| `service` | `$OTEL_SERVICE_NAME`, the Composer package | The service name on logs. |
 | `host` | `$VINKTAR_HOST`, `https://in.vinktar.com` | |
 | `enabled` | `true` | `false`: no key needed, nothing sent. |
 | `environment` | `$VINKTAR_ENVIRONMENT`, `$APP_ENV`, `production` | |
@@ -372,8 +516,8 @@ stops. Every later call gets the same answer.
 | `superProperties` | `[]` | On every event, from every scope. |
 | `flushAt` | `20` | Records that trigger a send. |
 | `maxQueueSize` | `1000` | Oldest dropped beyond it, and counted. |
-| `requestTimeoutMs` | `5000` | One deadline for the whole request. |
-| `shutdownTimeout` | `2000` | The bound on `close()`, the shutdown flush, and a send triggered by `flushAt`. |
+| `requestTimeoutMs` | `5000` | The bound on one request, inside `shutdownTimeout`. |
+| `shutdownTimeout` | `2000` | The bound on `flush()`, `close()`, the shutdown flush, and a send triggered by `flushAt`. |
 | `autoFlush` | `true` | Flush when the process shuts down, or when the client is released before that. |
 | `gzip` | `true` | Bodies over 1 KiB, when `ext-zlib` is loaded. |
 | `captureErrors` | `false` | Install the error handlers. |
@@ -398,8 +542,8 @@ stops. Every later call gets the same answer.
 ## How it works
 
 Every record is encoded when it is queued, so a hook that returns something unencodable costs only
-that record. Events and errors go to separate endpoints with separate holds, so a throttled event
-stream never delays a crash report. Any 2xx is an acceptance, a redirect is never followed (it would
+that record. Events, errors and logs go to separate endpoints with separate holds, so a throttled
+event stream never delays a crash report. Any 2xx is an acceptance, a redirect is never followed (it would
 carry your key somewhere else), a 429 holds only the categories the server named, and a 503 is kept
 and tried again later with backoff. What the SDK drops (sampled, deduplicated, refused, lost) is
 counted and sent to Vinktar, so you can see it.

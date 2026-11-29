@@ -26,7 +26,38 @@ if (is_string($log) && $log !== '') {
     ])."\n", \FILE_APPEND | \LOCK_EX);
 }
 
-switch (explode('/', trim($uri, '/'))[0]) {
+$mode = explode('/', trim($uri, '/'))[0];
+if (str_starts_with($mode, 'logs-')) {
+    // Only the log endpoint misbehaves; events and errors next to it are accepted as usual.
+    $mode = str_ends_with($uri, '/v1/logs') ? $mode : 'ok';
+}
+
+switch ($mode) {
+    case 'logs-ok':
+        http_response_code(200);
+        echo '{}';
+        break;
+
+    case 'logs-partial':
+        http_response_code(200);
+        echo '{"partialSuccess":{"rejectedLogRecords":"2","errorMessage":"too old"}}';
+        break;
+
+    case 'logs-forbidden':
+        http_response_code(403);
+        echo '{"code":7,"message":"forbidden"}';
+        break;
+
+    case 'logs-limited':
+        http_response_code(429);
+        header('Retry-After: 86400');
+        echo '{"code":8,"message":"monthly_cap_exceeded"}';
+        break;
+
+    case 'logs-hang':
+        sleep(5);
+        break;
+
     case 'redirect':
         http_response_code(307);
         header('Location: /target/v1/batch');

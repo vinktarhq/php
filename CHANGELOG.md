@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.0-beta.4
+
+- Logs: `Vinktar\Monolog\VinktarHandler` (Monolog 2.9 and 3) and `Client::log()` send log lines as
+  OTLP/JSON with the scope's user, device and session and the active span's ids. They need the new
+  `otlpKey` option (`VINKTAR_OTLP_KEY`), a secret key, and do nothing without it. The new `service`
+  option (`OTEL_SERVICE_NAME`) names the service. Logs have a queue and holds of their own, and
+  share the time a flush may take with events and errors.
+- OpenTelemetry: `IdentitySpanProcessor` and `IdentityLogRecordProcessor` in `Vinktar\OpenTelemetry`
+  put the scope's identity on spans and log records.
+- Errors captured while an OpenTelemetry or Sentry span is active carry `trace_id` and `span_id`.
+- A `Retry-After` too large for an integer no longer raises a warning in the application on PHP 8.5.
+- `flush()` takes `shutdownTimeout` (2 seconds) at most, for errors, events and logs together. It
+  waited up to `requestTimeoutMs` (5 seconds) for each, so a host that accepted connections and never
+  answered could hold a PHP process for 10 seconds or more. What does not fit stays queued, `flush()`
+  returns `false`, and the flush at shutdown does not wait for that host again. Raise
+  `shutdownTimeout` if a script needs longer.
+- A `logger` that calls back into the client while it is being written to no longer starts another
+  line.
+
 ## 0.2.0-beta.3
 
 - A client switched off with `'enabled' => false` no longer logs `inert: enabled is false` as a

@@ -31,6 +31,7 @@ final class Logger
     private array $seen = [];
     private float $windowStart = 0.0;
     private int $inWindow = 0;
+    private bool $emitting = false;
 
     public function __construct(mixed $sink = null, private readonly bool $debugEnabled = false)
     {
@@ -97,11 +98,23 @@ final class Logger
      */
     private function emit(string $level, string $message, array $context): void
     {
+        if ($this->emitting) {
+            return;
+        }
+        $this->emitting = true;
         try {
             ($this->sink)($level, '[vinktar] '.Bytes::truncate($message, self::MAX_LINE_BYTES), $context);
         } catch (\Throwable) {
             // A sink that throws must not take the application down with it.
+        } finally {
+            $this->emitting = false;
         }
+    }
+
+    /** Whether the sink is running: a line logged meanwhile is the SDK's own, on its way through the application's logger. */
+    public function isEmitting(): bool
+    {
+        return $this->emitting;
     }
 
     /**

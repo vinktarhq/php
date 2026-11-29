@@ -24,6 +24,7 @@ final class Options
         'superProperties', 'sendDefaultPii', 'redactedKeys', 'propertyDenylist', 'maxValueBytes', 'normalizeDepth',
         'includeRawStack', 'attachStacktrace', 'projectRoot', 'contextLines', 'beforeSend', 'beforeTrack', 'beforeBreadcrumb',
         'onError', 'logger', 'transport', 'captureErrors', 'previousHandlerLevels',
+        'otlpKey', 'service',
     ];
 
     /**
@@ -78,6 +79,8 @@ final class Options
         public readonly array $beforeBreadcrumb,
         public readonly ?\Closure $onError,
         public readonly Transport $transport,
+        public readonly string $otlpKey,
+        public readonly string $service,
         public readonly ?string $inert,
     ) {
     }
@@ -163,6 +166,14 @@ final class Options
         }
         if ($writeKey !== '' && !str_starts_with($writeKey, 'vnk_pk_') && !str_starts_with($writeKey, 'vnk_sk_')) {
             $logger->warn('the write key does not look like a Vinktar key (vnk_pk_… or vnk_sk_…)');
+        }
+
+        $otlpKey = $text('otlpKey');
+        if ($otlpKey === '') {
+            $otlpKey = $read('VINKTAR_OTLP_KEY');
+        }
+        if ($otlpKey !== '' && !str_starts_with($otlpKey, 'vnk_sk_')) {
+            $logger->warn('otlpKey does not look like a Vinktar secret key (vnk_sk_…)');
         }
 
         $inert = $enabled ? null : 'enabled is false';
@@ -277,6 +288,8 @@ final class Options
             beforeBreadcrumb: $hooks('beforeBreadcrumb'),
             onError: \is_callable($onError) ? \Closure::fromCallable($onError) : null,
             transport: $transport ?? new CurlTransport(),
+            otlpKey: $otlpKey,
+            service: self::service($text('service'), $read('OTEL_SERVICE_NAME')),
             inert: $inert,
         );
 
@@ -334,6 +347,8 @@ final class Options
             beforeBreadcrumb: [],
             onError: null,
             transport: new CurlTransport(),
+            otlpKey: '',
+            service: 'php',
             inert: $reason,
         );
     }
@@ -404,6 +419,27 @@ final class Options
         }
 
         return self::string(self::call('getcwd')) ?? '';
+    }
+
+    /** What the application calls itself, else its Composer package, else `php`. */
+    private static function service(string ...$names): string
+    {
+        foreach ($names as $name) {
+            if ($name !== '') {
+                return $name;
+            }
+        }
+        try {
+            if (class_exists(\Composer\InstalledVersions::class)) {
+                $name = \Composer\InstalledVersions::getRootPackage()['name'];
+
+                return $name === '__root__' || $name === '' ? 'php' : $name;
+            }
+        } catch (\Throwable) {
+            // Composer's own data is missing or not what it should be.
+        }
+
+        return 'php';
     }
 
     /**

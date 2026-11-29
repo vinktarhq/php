@@ -43,15 +43,20 @@ final class Queue
         return \count($this->items);
     }
 
+    public function bytes(): int
+    {
+        return $this->size;
+    }
+
     public function isEmpty(): bool
     {
         return $this->items === [];
     }
 
     /** Seal and append. False when the record cannot be encoded; nothing is queued then. */
-    public function push(string $category, mixed $item): bool
+    public function push(string $category, mixed $item, string $channel = ''): bool
     {
-        $entry = Entry::seal($category, $item);
+        $entry = Entry::seal($category, $item, $channel);
         if ($entry === null) {
             return false;
         }

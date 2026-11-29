@@ -22,6 +22,8 @@ final class HostileRunner
 {
     public const CAPABILITIES = ['common', 'backend'];
 
+    private const KINDS = ['cycle', 'throwing_accessor', 'self_replicating', 'no_json_form', 'deep', 'huge', 'bad_text', 'null', 'integer', 'object', 'list_of_null'];
+
     private const WRITE_KEY = 'vnk_sk_hostile';
 
     /** @var list<string> */
@@ -29,6 +31,44 @@ final class HostileRunner
 
     /** @var list<array{int, string, string, int}> what the application's error handler was called with */
     private array $handlerCalls = [];
+
+    /**
+     * The same rule for log(), which the shared fixture does not have: every kind of value in every
+     * place an argument or an attribute goes, and the options and hosts that go wrong.
+     *
+     * @return array<string, array{0: array<string, mixed>}>
+     */
+    public static function logCases(): array
+    {
+        $cases = [];
+        foreach (self::KINDS as $kind) {
+            $value = "hostile({$kind})";
+            $cases["log() given {$kind}"] = ['steps' => [
+                ['do' => 'log', 'args' => [$value, $value, $value, $value]],
+                ['do' => 'log', 'args' => ['error', 'with {v} as data', ['v' => $value, 'nested' => ['v' => $value], 'exception' => $value]]],
+                ['do' => 'log', 'args' => ['error', $value, [$value, $value], ['channel' => $value, 'timestamp' => $value]]],
+                ['do' => 'flush'],
+            ]];
+        }
+        $cases['log() with callbacks that throw'] = ['options' => ['logger' => 'throws', 'onError' => 'throws', 'transport' => 'throws'], 'steps' => [
+            ['do' => 'log', 'args' => ['error', 'a line', ['exception' => 'error(boom)']]],
+            ['do' => 'flush'],
+        ]];
+        $cases['log() and a host that never answers'] = ['options' => ['$runtime' => 'unreachableHost'], 'steps' => [
+            ['do' => 'log', 'args' => ['error', 'a line'], 'withinMs' => 50],
+            ['do' => 'flush', 'returns' => false],
+        ]];
+        $cases['log() and a key that is not one'] = ['options' => ['otlpKey' => 'hostile(list_of_null)', 'service' => 'hostile(object)'], 'steps' => [
+            ['do' => 'log', 'args' => ['error', 'a line']],
+            ['do' => 'flush', 'returns' => true],
+        ]];
+        $out = [];
+        foreach ($cases as $name => $case) {
+            $out[$name] = [['name' => $name, 'capability' => 'backend', ...$case]];
+        }
+
+        return $out;
+    }
 
     /**
      * Why this SDK does not run a case, or null when it does.
@@ -128,6 +168,7 @@ final class HostileRunner
         };
         $options = [
             'writeKey' => self::WRITE_KEY,
+            'otlpKey' => self::WRITE_KEY,
             'transport' => $transport,
             'autoFlush' => false,
             // identify() with nothing to link and no traits is not sent, so the root scope has a device.

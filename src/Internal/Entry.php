@@ -22,6 +22,7 @@ final class Entry
     private function __construct(
         public readonly string $category,
         public readonly string $json,
+        public readonly string $channel = '',
     ) {
     }
 
@@ -34,7 +35,7 @@ final class Entry
      * The queue's own copy of a record, or null when it cannot be sent at all (a resource, NAN or
      * INF, a cycle, anything JSON cannot say).
      */
-    public static function seal(string $category, mixed $item): ?self
+    public static function seal(string $category, mixed $item, string $channel = ''): ?self
     {
         if (!\is_array($item) || ($item !== [] && array_is_list($item))) {
             return null;
@@ -50,6 +51,6 @@ final class Entry
             return null;
         }
 
-        return new self($category, $json);
+        return new self($category, $json, $channel);
     }
 }

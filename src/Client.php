@@ -18,11 +18,13 @@ use Vinktar\Internal\Input;
 use Vinktar\Internal\KeyedValve;
 use Vinktar\Internal\Limits;
 use Vinktar\Internal\Logger;
+use Vinktar\Internal\LogRecord;
 use Vinktar\Internal\Normalizer;
 use Vinktar\Internal\Options;
 use Vinktar\Internal\Sampling;
 use Vinktar\Internal\ScopeStore;
 use Vinktar\Internal\Shutdown;
+use Vinktar\Internal\TraceContext;
 use Vinktar\Internal\Traits;
 use Vinktar\Internal\Valve;
 
@@ -72,12 +74,15 @@ final class Client
     private readonly KeyedValve $typeValve;
     private readonly Normalizer $normalizer;
     private readonly ExceptionBuilder $exceptions;
+    private readonly LogRecord $logRecords;
     /** @var array<string, mixed> */
     private readonly array $context;
     private bool $closed = false;
     private ?bool $closeResult = null;
     private bool $handlersInstalled = false;
     private bool $shutdownFlushed = false;
+    private bool $logging = false;
+    private bool $saidNoOtlpKey = false;
 
     /**
      * Never throws. With no write key (and `enabled` not false) the client logs one error and is inert.
@@ -107,6 +112,7 @@ final class Client
 
         $this->normalizer = new Normalizer($this->o->maxValueBytes, $this->o->normalizeDepth, Limits::MAX_PROPERTIES_PER_EVENT, $this->o->redactedKeys, $this->o->propertyDenylist);
         $this->exceptions = new ExceptionBuilder($this->o->projectRoot, $this->o->includeRawStack, $this->o->contextLines);
+        $this->logRecords = new LogRecord($this->o->normalizeDepth, $this->o->redactedKeys, $this->o->propertyDenylist);
         $this->context = $this->baseContext();
 
         // The configured identity is the root's and nobody else's: fresh scopes and reset() never bring it back.
@@ -136,6 +142,8 @@ final class Client
             onBilling: $onError === null ? null : static function () use ($onError): void {
                 $onError(new \RuntimeException('vinktar: the monthly cap was reached; events are paused'));
             },
+            otlpKey: $this->o->otlpKey,
+            logResource: $this->o->otlpKey === '' ? '{}' : LogRecord::resource($this->o),
         );
 
         if ($this->o->inert === null && $this->o->autoFlush) {
@@ -541,6 +549,33 @@ final class Client
         $this->guarded(fn () => $this->scopes->current()->setContext($context));
     }
 
+    // Logs ------------------------------------------------------------------------------------------
+
+    /**
+     * One log line, with the scope's user, device and session and the active span's ids. Needs the
+     * `otlpKey` option; without it this does nothing. Never creates an error report: an exception in
+     * `$attributes['exception']` becomes attributes of the line.
+     *
+     * @param string                                                            $level      a PSR-3 level
+     * @param string|\Stringable                                                $message    `{placeholders}` are filled from the attributes
+     * @param array<string, mixed>                                              $attributes
+     * @param array{channel?: string|null, timestamp?: \DateTimeInterface|null} $options
+     */
+    public function log(mixed $level, mixed $message, mixed $attributes = [], mixed $options = []): void
+    {
+        // What the SDK causes to be logged (its own lines, its transport, a value being read) is not
+        // the application's, and recording it could go on forever.
+        if ($this->logging || $this->logger->isEmitting() || $this->dispatcher->isSending()) {
+            return;
+        }
+        $this->logging = true;
+        try {
+            $this->guarded(fn () => $this->record($level, $message, $attributes, $options));
+        } finally {
+            $this->logging = false;
+        }
+    }
+
     // Scopes ----------------------------------------------------------------------------------------
 
     /** The current scope. */
@@ -658,8 +693,9 @@ final class Client
     }
 
     /**
-     * Send what is queued. True only when everything queued when the call started was accepted by the
-     * server; false while any of it is held, retrying, or was refused. Safe to call again later.
+     * Send what is queued, in `shutdownTimeout` at most. True only when everything queued when the call
+     * started was accepted by the server; false while any of it is held, retrying, or was refused, or
+     * when the time ran out. What was not sent stays queued. Safe to call again later.
      */
     public function flush(): bool
     {
@@ -674,7 +710,7 @@ final class Client
                 Handlers::reportSurvived(error_get_last());
             }
 
-            return $this->dispatcher->flush();
+            return $this->dispatcher->flush($this->deadline());
         }, false);
     }
 
@@ -754,6 +790,52 @@ final class Client
                 $this->dispatcher->flush($this->deadline());
             }
         });
+    }
+
+    private function record(mixed $level, mixed $message, mixed $attributes, mixed $options): void
+    {
+        if (!$this->ready('log')) {
+            return;
+        }
+        if ($this->o->otlpKey === '') {
+            if (!$this->saidNoOtlpKey) {
+                $this->saidNoOtlpKey = true;
+                $this->logger->debug('log(): no OTLP key, so no logs are sent; pass ["otlpKey" => ...] or set VINKTAR_OTLP_KEY');
+            }
+
+            return;
+        }
+        if ($this->dispatcher->logsStopped()) {
+            return;
+        }
+        $text = Input::text($message);
+        if ($text === null) {
+            $this->logger->warn('log() needs text; '.Input::describe($message).' was ignored');
+
+            return;
+        }
+        $severity = strtolower(Bytes::truncate(Input::text($level) ?? '', 32));
+        if (!isset(LogRecord::SEVERITY[$severity])) {
+            $this->logger->warn('log(): '.Input::describe($level).' is not a PSR-3 level; sent as info');
+            $severity = 'info';
+        }
+        $attributes = $this->arrayArgument('log', 'attributes', $attributes);
+        $options = $this->arrayArgument('log', 'options', $options);
+        $channel = Bytes::truncate(Input::text($options['channel'] ?? null) ?? '', LogRecord::MAX_KEY_BYTES);
+        $time = $options['timestamp'] ?? null;
+
+        if ($this->dispatcher->logsFull()) {
+            $this->logger->warn('the log queue is full; the oldest lines are dropped until the server takes some');
+        }
+        $record = $this->logRecords->build($severity, $text, $attributes, $this->scopes->current()->identity(), TraceContext::current(), $time instanceof \DateTimeInterface ? $time : null);
+        if (!$this->dispatcher->logs->push('log', $record, $channel === '' ? Version::LIB : $channel)) {
+            $this->drop('invalid', 'log');
+
+            return;
+        }
+        if ($this->dispatcher->logsDue()) {
+            $this->dispatcher->flush($this->deadline());
+        }
     }
 
     private function flushAtShutdown(): void
@@ -851,6 +933,11 @@ final class Client
         }
         if ($sessionId !== null) {
             $event['session_id'] = $sessionId;
+        }
+        $trace = TraceContext::current();
+        if ($trace !== null) {
+            $event['trace_id'] = $trace['trace_id'];
+            $event['span_id'] = $trace['span_id'];
         }
         if ($this->o->release !== '') {
             $event['release'] = $this->o->release;

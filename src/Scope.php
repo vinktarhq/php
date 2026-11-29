@@ -74,6 +74,19 @@ final class Scope
         return $this->sessionId;
     }
 
+    /**
+     * @internal who this is, as attributes of a log line or a span
+     *
+     * @return array<non-empty-string, string>
+     */
+    public function identity(): array
+    {
+        return array_filter(
+            ['vinktar.user_id' => $this->userId, 'vinktar.device_id' => $this->deviceId, 'vinktar.session_id' => $this->sessionId],
+            static fn (?string $id): bool => $id !== null,
+        );
+    }
+
     /** @return array<string, string> */
     public function tags(): array
     {

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Vinktar\Tests\Spec;
 
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\DataProviderExternal;
 use PHPUnit\Framework\TestCase;
 use Vinktar\Tests\Support\HostileRunner;
 
@@ -54,6 +55,7 @@ final class HostileTest extends TestCase
      * @param array<string, mixed> $case
      */
     #[DataProvider('cases')]
+    #[DataProviderExternal(HostileRunner::class, 'logCases')]
     public function testCase(array $case): void
     {
         if (HostileRunner::needsItsOwnProcess($case)) {
